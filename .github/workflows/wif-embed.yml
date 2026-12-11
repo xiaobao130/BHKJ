@@ -1,0 +1,75 @@
+name: wif-embed
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 'JSON {project,pool,provider}'
+        required: true
+        default: '{"project":"87165905547","pool":"github-actions-pool","provider":"github-actions"}'
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  embed:
+    runs-on: ubuntu-latest
+    steps:
+      - name: find embedding models and call embedContent
+        env:
+          TARGET: ${{ inputs.target }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request, urllib.error, urllib.parse
+
+          t = json.loads(os.environ['TARGET'])
+          name = 'projects/%s/locations/global/workloadIdentityPools/%s/providers/%s' % (t['project'], t['pool'], t['provider'])
+          aud = '//iam.googleapis.com/' + name
+          u = os.environ['ACTIONS_ID_TOKEN_REQUEST_URL'] + '&audience=' + urllib.parse.quote(aud, safe='')
+          req = urllib.request.Request(u, headers={'Authorization': 'bearer ' + os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']})
+          jwt = json.loads(urllib.request.urlopen(req, timeout=30).read())['value']
+          body = urllib.parse.urlencode({
+              'grant_type': 'urn:ietf:params:oauth:grant-type:token-exchange',
+              'audience': aud,
+              'scope': 'https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/generative-language',
+              'requested_token_type': 'urn:ietf:params:oauth:token-type:access_token',
+              'subject_token_type': 'urn:ietf:params:oauth:token-type:jwt',
+              'subject_token': jwt}).encode()
+          req = urllib.request.Request('https://sts.googleapis.com/v1/token', data=body,
+                                       headers={'Content-Type': 'application/x-www-form-urlencoded'})
+          tok = json.loads(urllib.request.urlopen(req, timeout=30).read())['access_token']
+          print('TOKEN_OK')
+
+          base = 'https://generativelanguage.googleapis.com/v1beta'
+          def get(url):
+              req = urllib.request.Request(url, headers={'Authorization': 'Bearer ' + tok})
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  return json.loads(r.read())
+
+          ms = get(base + '/models').get('models') or []
+          emb = []
+          for m in ms:
+              mid = m['name'].split('/')[-1]
+              methods = m.get('supportedGenerationMethods') or []
+              if any('embed' in x.lower() for x in methods) or 'embedding' in mid:
+                  emb.append(mid)
+          print('EMBED_MODELS=' + ','.join(emb[:10]))
+
+          def post(url, payload):
+              req = urllib.request.Request(url, data=json.dumps(payload).encode(),
+                                           headers={'Authorization': 'Bearer ' + tok, 'Content-Type': 'application/json'})
+              try:
+                  with urllib.request.urlopen(req, timeout=45) as r:
+                      return r.status, r.read().decode('utf-8', 'ignore')[:220]
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read().decode('utf-8', 'ignore')[:200]
+              except Exception as e:
+                  return 'ERR', repr(e)[:100]
+
+          for mid in emb[:6]:
+              s, b = post('%s/models/%s:embedContent' % (base, mid),
+                          {'model': 'models/' + mid, 'content': {'parts': [{'text': 'hello'}]}})
+              print('EMB %-32s %-4s %s' % (mid, s, b.replace('\n', ' ')[:140]))
+              s2, b2 = post('%s/models/%s:batchEmbedContents' % (base, mid),
+                            {'requests': [{'model': 'models/' + mid, 'content': {'parts': [{'text': 'hi'}]}}]})
+              print('BEM %-32s %-4s %s' % (mid, s2, b2.replace('\n', ' ')[:120]))
+          PY
