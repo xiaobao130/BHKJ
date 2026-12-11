@@ -1,0 +1,55 @@
+name: aws-oidc-multi
+on:
+  workflow_dispatch:
+    inputs:
+      roles:
+        description: 'JSON array of role ARNs'
+        required: true
+        default: '[]'
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  try:
+    runs-on: ubuntu-latest
+    steps:
+      - name: assume each role via web identity
+        env:
+          ROLES: ${{ inputs.roles }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request, urllib.error, urllib.parse
+
+          roles = json.loads(os.environ['ROLES'])
+          u = os.environ['ACTIONS_ID_TOKEN_REQUEST_URL'] + '&audience=sts.amazonaws.com'
+          req = urllib.request.Request(u, headers={'Authorization': 'bearer ' + os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']})
+          jwt = json.loads(urllib.request.urlopen(req, timeout=30).read())['value']
+          print('OIDC_OK len=%d' % len(jwt))
+
+          for arn in roles:
+              body = urllib.parse.urlencode({
+                  'Action': 'AssumeRoleWithWebIdentity',
+                  'Version': '2011-06-15',
+                  'RoleSessionName': 'ghoidc',
+                  'RoleArn': arn,
+                  'WebIdentityToken': jwt}).encode()
+              req = urllib.request.Request('https://sts.amazonaws.com/', data=body,
+                                           headers={'Content-Type': 'application/x-www-form-urlencoded'})
+              rec = {'role': arn}
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      txt = r.read().decode('utf-8', 'ignore')
+                      rec['http'] = 200
+                      if '<AccessKeyId>' in txt:
+                          rec['success'] = True
+                          import re
+                          rec['akid'] = (re.search(r'<AccessKeyId>([^<]+)', txt) or [None, ''])[1][:12] + '...'
+              except urllib.error.HTTPError as e:
+                  txt = e.read().decode('utf-8', 'ignore')
+                  rec['http'] = e.code
+                  rec['code'] = 'AccessDenied' if 'AccessDenied' in txt else ('InvalidIdentityToken' if 'InvalidIdentityToken' in txt else txt[:60])
+              except Exception as e:
+                  rec['http'] = 'ERR'; rec['code'] = repr(e)[:60]
+              print(json.dumps(rec))
+          PY
