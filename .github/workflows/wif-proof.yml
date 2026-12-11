@@ -1,0 +1,72 @@
+name: wif-proof
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 'JSON {project,pool,provider}'
+        required: true
+        default: '{}'
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  proof:
+    runs-on: ubuntu-latest
+    steps:
+      - name: real inference proof
+        env:
+          TARGET: ${{ inputs.target }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request, urllib.error, urllib.parse
+
+          t = json.loads(os.environ['TARGET'])
+          name = 'projects/%s/locations/global/workloadIdentityPools/%s/providers/%s' % (t['project'], t['pool'], t['provider'])
+          aud = '//iam.googleapis.com/' + name
+          u = os.environ['ACTIONS_ID_TOKEN_REQUEST_URL'] + '&audience=' + urllib.parse.quote(aud, safe='')
+          req = urllib.request.Request(u, headers={'Authorization': 'bearer ' + os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']})
+          jwt = json.loads(urllib.request.urlopen(req, timeout=30).read())['value']
+          body = urllib.parse.urlencode({
+              'grant_type': 'urn:ietf:params:oauth:grant-type:token-exchange',
+              'audience': aud,
+              'scope': 'https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/generative-language',
+              'requested_token_type': 'urn:ietf:params:oauth:token-type:access_token',
+              'subject_token_type': 'urn:ietf:params:oauth:token-type:jwt',
+              'subject_token': jwt}).encode()
+          req = urllib.request.Request('https://sts.googleapis.com/v1/token', data=body,
+                                       headers={'Content-Type': 'application/x-www-form-urlencoded'})
+          tok = json.loads(urllib.request.urlopen(req, timeout=30).read())['access_token']
+          print('PROOF token_ok=1 project=%s' % t['project'])
+
+          base = 'https://generativelanguage.googleapis.com/v1beta'
+          req = urllib.request.Request(base + '/models', headers={'Authorization': 'Bearer ' + tok})
+          ms = json.loads(urllib.request.urlopen(req, timeout=30).read()).get('models') or []
+          ids = [m['name'].split('/')[-1] for m in ms]
+          print('PROOF models=%d sample=%s' % (len(ids), ','.join(ids[:6])))
+
+          ok = 0
+          for mid in (ids[:6] if ids else []):
+              url = '%s/models/%s:generateContent' % (base, mid)
+              payload = json.dumps({'contents': [{'role': 'user', 'parts': [{'text': '用中文回答：1+1 等于几？只回答答案'}]}],
+                                    'generationConfig': {'maxOutputTokens': 32}}).encode()
+              req = urllib.request.Request(url, data=payload,
+                                           headers={'Authorization': 'Bearer ' + tok, 'Content-Type': 'application/json'})
+              try:
+                  with urllib.request.urlopen(req, timeout=60) as r:
+                      js = json.loads(r.read())
+                      txt = ''
+                      try:
+                          txt = js['candidates'][0]['content']['parts'][0]['text']
+                      except Exception:
+                          txt = json.dumps(js)[:120]
+                      print('PROOF generate_ok model=%s reply=%s' % (mid, txt.replace('\n', ' ')[:120]))
+                      ok += 1
+                      if ok >= 2:
+                          break
+              except urllib.error.HTTPError as e:
+                  print('PROOF generate_fail model=%s http=%s err=%s' % (mid, e.code, e.read().decode('utf-8', 'ignore')[:120]))
+              except Exception as e:
+                  print('PROOF generate_fail model=%s err=%r' % (mid, e))
+          print('PROOF done ok=%d' % ok)
+          PY
