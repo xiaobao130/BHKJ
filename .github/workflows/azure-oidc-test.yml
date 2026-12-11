@@ -1,0 +1,66 @@
+name: azure-oidc-test
+on:
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: 'JSON array of {tenant,client,sub}'
+        required: true
+        default: '[]'
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  t:
+    runs-on: ubuntu-latest
+    steps:
+      - name: exchange OIDC for Azure AD token
+        env:
+          TARGETS: ${{ inputs.targets }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request, urllib.error, urllib.parse
+
+          targets = json.loads(os.environ['TARGETS'])
+          u = os.environ['ACTIONS_ID_TOKEN_REQUEST_URL'] + '&audience=api://AzureADTokenExchange'
+          req = urllib.request.Request(u, headers={'Authorization': 'bearer ' + os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']})
+          jwt = json.loads(urllib.request.urlopen(req, timeout=30).read())['value']
+          print('OIDC_OK len=%d' % len(jwt))
+
+          for t in targets:
+              rec = {'tenant': t['tenant'], 'client': t['client']}
+              url = 'https://login.microsoftonline.com/%s/oauth2/v2.0/token' % t['tenant']
+              body = urllib.parse.urlencode({
+                  'client_id': t['client'],
+                  'scope': 'https://management.azure.com/.default',
+                  'grant_type': 'client_credentials',
+                  'client_assertion_type': 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer',
+                  'client_assertion': jwt}).encode()
+              try:
+                  req2 = urllib.request.Request(url, data=body,
+                                                headers={'Content-Type': 'application/x-www-form-urlencoded'})
+                  with urllib.request.urlopen(req2, timeout=30) as r:
+                      js = json.loads(r.read())
+                      rec['http'] = 200
+                      tok = js.get('access_token')
+                      rec['token'] = bool(tok)
+              except urllib.error.HTTPError as e:
+                  rec['http'] = e.code
+                  rec['err'] = e.read().decode('utf-8', 'ignore')[:160]
+                  print(json.dumps(rec)); continue
+              except Exception as e:
+                  rec['http'] = 'ERR'; print(json.dumps(rec)); continue
+
+              try:
+                  req3 = urllib.request.Request('https://management.azure.com/subscriptions?api-version=2022-12-01',
+                                                headers={'Authorization': 'Bearer ' + tok})
+                  with urllib.request.urlopen(req3, timeout=30) as r3:
+                      js3 = json.loads(r3.read())
+                      subs = [s['subscriptionId'] for s in (js3.get('value') or [])]
+                      rec['subs'] = subs[:5]
+              except urllib.error.HTTPError as e:
+                  rec['subs_http'] = e.code
+              except Exception:
+                  rec['subs_http'] = 'ERR'
+              print(json.dumps(rec))
+          PY
