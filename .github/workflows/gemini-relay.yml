@@ -1,0 +1,77 @@
+name: gemini-relay
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 'JSON {project,pool,provider}'
+        required: true
+        default: '{"project":"855475113448","pool":"eto-github","provider":"eto-github"}'
+      prompt:
+        description: 'prompt text'
+        required: true
+        default: 'hi'
+      model:
+        description: 'model id'
+        required: false
+        default: 'gemini-flash-latest'
+      maxtok:
+        description: 'max output tokens'
+        required: false
+        default: '512'
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  relay:
+    runs-on: ubuntu-latest
+    steps:
+      - name: call gemini
+        env:
+          TARGET: ${{ inputs.target }}
+          PROMPT: ${{ inputs.prompt }}
+          MODEL: ${{ inputs.model }}
+          MAXTOK: ${{ inputs.maxtok }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request, urllib.error, urllib.parse, base64
+
+          t = json.loads(os.environ['TARGET'])
+          name = 'projects/%s/locations/global/workloadIdentityPools/%s/providers/%s' % (t['project'], t['pool'], t['provider'])
+          aud = '//iam.googleapis.com/' + name
+          u = os.environ['ACTIONS_ID_TOKEN_REQUEST_URL'] + '&audience=' + urllib.parse.quote(aud, safe='')
+          req = urllib.request.Request(u, headers={'Authorization': 'bearer ' + os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']})
+          jwt = json.loads(urllib.request.urlopen(req, timeout=30).read())['value']
+          body = urllib.parse.urlencode({
+              'grant_type': 'urn:ietf:params:oauth:grant-type:token-exchange',
+              'audience': aud,
+              'scope': 'https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/generative-language',
+              'requested_token_type': 'urn:ietf:params:oauth:token-type:access_token',
+              'subject_token_type': 'urn:ietf:params:oauth:token-type:jwt',
+              'subject_token': jwt}).encode()
+          req = urllib.request.Request('https://sts.googleapis.com/v1/token', data=body,
+                                       headers={'Content-Type': 'application/x-www-form-urlencoded'})
+          tok = json.loads(urllib.request.urlopen(req, timeout=30).read())['access_token']
+
+          model = os.environ.get('MODEL') or 'gemini-flash-latest'
+          prompt = os.environ.get('PROMPT') or 'hi'
+          maxtok = int(os.environ.get('MAXTOK') or 512)
+          url = 'https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent' % model
+          payload = json.dumps({'contents': [{'role': 'user', 'parts': [{'text': prompt}]}],
+                                'generationConfig': {'maxOutputTokens': maxtok}}).encode()
+          req = urllib.request.Request(url, data=payload,
+                                       headers={'Authorization': 'Bearer ' + tok, 'Content-Type': 'application/json'})
+          try:
+              with urllib.request.urlopen(req, timeout=90) as r:
+                  js = json.loads(r.read())
+                  txt = js['candidates'][0]['content']['parts'][0]['text']
+                  b64 = base64.b64encode(txt.encode('utf-8')).decode()
+                  print('RELAY_STATUS=200')
+                  print('RELAY_B64=' + b64)
+          except urllib.error.HTTPError as e:
+              print('RELAY_STATUS=%s' % e.code)
+              print('RELAY_ERR=' + e.read().decode('utf-8', 'ignore')[:300].replace('\n', ' '))
+          except Exception as e:
+              print('RELAY_STATUS=ERR')
+              print('RELAY_ERR=' + repr(e)[:200])
+          PY
