@@ -1,0 +1,79 @@
+name: keycheck
+on:
+  workflow_dispatch:
+    inputs:
+      keys:
+        description: 'JSON array of {vendor,key} to test'
+        required: true
+        default: '[]'
+      chat:
+        description: 'also test a 1-token chat (true/false)'
+        required: false
+        default: 'false'
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: verify keys
+        run: |
+          echo "runner egress test:"
+          curl -s -o /dev/null -w "openai_reachable=%{http_code}\n" https://api.openai.com/v1/models || true
+          python3 - <<'PY'
+          import json, os, urllib.request, urllib.error
+          keys = json.loads(os.environ['KEYS_JSON'])
+          do_chat = os.environ.get('DO_CHAT','false') == 'true'
+          out = []
+          for item in keys:
+              vendor = item.get('vendor'); k = item.get('key')
+              if vendor == 'openai':
+                  url = 'https://api.openai.com/v1/models'
+                  hdr = {'Authorization': 'Bearer ' + k}
+              else:
+                  url = 'https://api.anthropic.com/v1/models'
+                  hdr = {'x-api-key': k, 'anthropic-version': '2023-06-01'}
+              rec = {'vendor': vendor, 'masked': k[:16] + '...' + k[-6:]}
+              try:
+                  req = urllib.request.Request(url, headers=hdr)
+                  with urllib.request.urlopen(req, timeout=25) as r:
+                      body = r.read().decode('utf-8', 'ignore')
+                      rec['models_http'] = r.status
+                      try:
+                          j = json.loads(body)
+                          rec['models'] = len(j.get('data') or [])
+                          rec['sample'] = [m.get('id') for m in (j.get('data') or [])][:5]
+                      except Exception:
+                          rec['body_head'] = body[:120]
+              except urllib.error.HTTPError as e:
+                  rec['models_http'] = e.code
+                  rec['err'] = e.read().decode('utf-8', 'ignore')[:200]
+              except Exception as e:
+                  rec['models_http'] = 'ERR'
+                  rec['err'] = repr(e)[:120]
+              print(json.dumps(rec, ensure_ascii=False))
+              out.append(rec)
+          if do_chat:
+              for item in keys:
+                  vendor = item.get('vendor'); k = item.get('key')
+                  if vendor == 'openai':
+                      url = 'https://api.openai.com/v1/chat/completions'
+                      hdr = {'Authorization': 'Bearer ' + k, 'Content-Type': 'application/json'}
+                      payload = {'model': 'gpt-4o-mini', 'messages': [{'role': 'user', 'content': 'hi'}], 'max_tokens': 1}
+                  else:
+                      url = 'https://api.anthropic.com/v1/messages'
+                      hdr = {'x-api-key': k, 'anthropic-version': '2023-06-01', 'Content-Type': 'application/json'}
+                      payload = {'model': 'claude-haiku-4-5-20251001', 'max_tokens': 1, 'messages': [{'role': 'user', 'content': 'hi'}]}
+                  try:
+                      req = urllib.request.Request(url, data=json.dumps(payload).encode(), headers=hdr, method='POST')
+                      with urllib.request.urlopen(req, timeout=30) as r:
+                          print('CHAT', vendor, k[:16], r.status, r.read().decode('utf-8','ignore')[:150])
+                  except urllib.error.HTTPError as e:
+                      print('CHAT', vendor, k[:16], e.code, e.read().decode('utf-8','ignore')[:200])
+                  except Exception as e:
+                      print('CHAT', vendor, k[:16], 'ERR', repr(e)[:100])
+          PY
+        env:
+          KEYS_JSON: ${{ inputs.keys }}
+          DO_CHAT: ${{ inputs.chat }}
