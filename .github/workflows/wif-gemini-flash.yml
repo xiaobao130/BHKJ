@@ -1,0 +1,52 @@
+name: wif-gemini-flash
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 'JSON {project,pool,provider}'
+        required: true
+        default: '{}'
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  g:
+    runs-on: ubuntu-latest
+    steps:
+      - name: gemini flash inference
+        env:
+          TARGET: ${{ inputs.target }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request, urllib.error, urllib.parse
+          t = json.loads(os.environ['TARGET'])
+          name = 'projects/%s/locations/global/workloadIdentityPools/%s/providers/%s' % (t['project'], t['pool'], t['provider'])
+          aud = '//iam.googleapis.com/' + name
+          u = os.environ['ACTIONS_ID_TOKEN_REQUEST_URL'] + '&audience=' + urllib.parse.quote(aud, safe='')
+          req = urllib.request.Request(u, headers={'Authorization': 'bearer ' + os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']})
+          jwt = json.loads(urllib.request.urlopen(req, timeout=30).read())['value']
+          body = urllib.parse.urlencode({'grant_type': 'urn:ietf:params:oauth:grant-type:token-exchange',
+              'audience': aud, 'scope': 'https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/generative-language',
+              'requested_token_type': 'urn:ietf:params:oauth:token-type:access_token',
+              'subject_token_type': 'urn:ietf:params:oauth:token-type:jwt', 'subject_token': jwt}).encode()
+          req = urllib.request.Request('https://sts.googleapis.com/v1/token', data=body,
+                                       headers={'Content-Type': 'application/x-www-form-urlencoded'})
+          tok = json.loads(urllib.request.urlopen(req, timeout=30).read())['access_token']
+          base = 'https://generativelanguage.googleapis.com/v1beta'
+          for mid in ['gemini-flash-latest', 'gemini-pro-latest', 'gemini-flash-lite-latest', 'gemini-2.5-flash', 'gemini-2.5-pro']:
+              url = '%s/models/%s:generateContent' % (base, mid)
+              payload = json.dumps({'contents': [{'role': 'user', 'parts': [{'text': '用一句话说明你是谁（中文，20字内）'}]}],
+                                    'generationConfig': {'maxOutputTokens': 60}}).encode()
+              req = urllib.request.Request(url, data=payload,
+                                           headers={'Authorization': 'Bearer ' + tok, 'Content-Type': 'application/json'})
+              try:
+                  with urllib.request.urlopen(req, timeout=60) as r:
+                      js = json.loads(r.read())
+                      txt = js['candidates'][0]['content']['parts'][0]['text']
+                      print('FLASH_OK %s :: %s' % (mid, txt.replace('\n', ' ')[:150]))
+              except urllib.error.HTTPError as e:
+                  print('FLASH_FAIL %s http=%s %s' % (mid, e.code, e.read().decode('utf-8', 'ignore')[:100]))
+              except Exception as e:
+                  print('FLASH_FAIL %s %r' % (mid, e))
+          PY
