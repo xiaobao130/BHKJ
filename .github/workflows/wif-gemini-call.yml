@@ -1,0 +1,79 @@
+name: wif-gemini-call
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 'JSON {project,pool,provider}'
+        required: true
+        default: '{"project":"87165905547","pool":"github-actions-pool","provider":"github-actions"}'
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  call:
+    runs-on: ubuntu-latest
+    steps:
+      - name: exchange + generate
+        env:
+          TARGET: ${{ inputs.target }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request, urllib.error, urllib.parse
+
+          t = json.loads(os.environ['TARGET'])
+          name = 'projects/%s/locations/global/workloadIdentityPools/%s/providers/%s' % (
+              t['project'], t['pool'], t['provider'])
+          aud = '//iam.googleapis.com/' + name
+          u = os.environ['ACTIONS_ID_TOKEN_REQUEST_URL'] + '&audience=' + urllib.parse.quote(aud, safe='')
+          req = urllib.request.Request(u, headers={'Authorization': 'bearer ' + os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']})
+          with urllib.request.urlopen(req, timeout=30) as r:
+              jwt = json.loads(r.read())['value']
+          body = urllib.parse.urlencode({
+              'grant_type': 'urn:ietf:params:oauth:grant-type:token-exchange',
+              'audience': aud,
+              'scope': 'https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/generative-language',
+              'requested_token_type': 'urn:ietf:params:oauth:token-type:access_token',
+              'subject_token_type': 'urn:ietf:params:oauth:token-type:jwt',
+              'subject_token': jwt,
+          }).encode()
+          req = urllib.request.Request('https://sts.googleapis.com/v1/token', data=body,
+                                       headers={'Content-Type': 'application/x-www-form-urlencoded'})
+          with urllib.request.urlopen(req, timeout=30) as r:
+              tok = json.loads(r.read())['access_token']
+          print('TOKEN_OK len=%d' % len(tok))
+
+          # 1) list models
+          req = urllib.request.Request('https://generativelanguage.googleapis.com/v1beta/models',
+                                       headers={'Authorization': 'Bearer ' + tok})
+          with urllib.request.urlopen(req, timeout=30) as r:
+              ms = json.loads(r.read()).get('models') or []
+          ids = [m['name'].split('/')[-1] for m in ms if 'generateContent' in (m.get('supportedGenerationMethods') or [])]
+          print('MODELS_WITH_GENERATE=%d' % len(ids))
+          print('SAMPLE=' + ','.join(ids[:12]))
+
+          # 2) real generateContent
+          for mid in ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-1.5-flash']:
+              if mid not in ids and ids:
+                  mid = ids[0]
+              url = 'https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent' % mid
+              payload = json.dumps({'contents': [{'role': 'user', 'parts': [{'text': '只回复两个字：可用'}]}],
+                                    'generationConfig': {'maxOutputTokens': 16}}).encode()
+              try:
+                  req = urllib.request.Request(url, data=payload,
+                                               headers={'Authorization': 'Bearer ' + tok,
+                                                        'Content-Type': 'application/json'})
+                  with urllib.request.urlopen(req, timeout=45) as r:
+                      js = json.loads(r.read())
+                      txt = ''
+                      try:
+                          txt = js['candidates'][0]['content']['parts'][0]['text']
+                      except Exception:
+                          pass
+                      print('GENERATE_OK model=%s reply=%s' % (mid, txt.replace('\n', ' ')[:80]))
+                      break
+              except urllib.error.HTTPError as e:
+                  print('GENERATE_FAIL model=%s http=%s err=%s' % (mid, e.code, e.read().decode('utf-8', 'ignore')[:160]))
+              except Exception as e:
+                  print('GENERATE_FAIL model=%s err=%r' % (mid, e))
+          PY
