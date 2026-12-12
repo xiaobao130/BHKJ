@@ -35,7 +35,7 @@ jobs:
               rec = {'project': t['project'], 'pool': t['pool'], 'provider': t['provider']}
               u = os.environ['ACTIONS_ID_TOKEN_REQUEST_URL'] + '&audience=https://iam.googleapis.com/' + t['provider']
               r = urllib.request.Request(u, headers={'Authorization': 'bearer ' + os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']})
-              jwt = json.loads(urllib.request.urlopen(req=None if False else r, timeout=30).read())['value']
+              jwt = json.loads(urllib.request.urlopen(r, timeout=30).read())['value']
               body = urllib.parse.urlencode({
                   'grantType': 'urn:ietf:params:oauth:grant-type:token-exchange',
                   'audience': '//iam.googleapis.com/' + t['provider'],
