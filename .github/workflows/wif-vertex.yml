@@ -85,8 +85,24 @@ jobs:
 
               p = t['project']
               for label, tk in tokens:
-                  # serviceusage: aiplatform 是否启用
+                  # serviceusage: aiplatform 是否启用；未启用则尝试启用
                   s, b = get('https://serviceusage.googleapis.com/v1/projects/%s/services/aiplatform.googleapis.com' % p, tk)
+                  rec[label + '_su_aiplatform'] = s
+                  if s == 200:
+                      try: rec[label + '_su_state'] = json.loads(b).get('state')
+                      except Exception: pass
+                      if rec.get(label + '_su_state') != 'ENABLED':
+                          s2, b2 = post('https://serviceusage.googleapis.com/v1/projects/%s/services/aiplatform.googleapis.com:enable' % p,
+                                        headers={'Authorization': 'Bearer ' + tk, 'Content-Type': 'application/json'},
+                                        data=b'{}')
+                          rec[label + '_su_enable'] = s2
+                          rec[label + '_su_enable_err'] = b2[:160]
+                  elif s in (403, 404):
+                      s2, b2 = post('https://serviceusage.googleapis.com/v1/projects/%s/services/aiplatform.googleapis.com:enable' % p,
+                                    headers={'Authorization': 'Bearer ' + tk, 'Content-Type': 'application/json'},
+                                    data=b'{}')
+                      rec[label + '_su_enable'] = s2
+                      rec[label + '_su_enable_err'] = b2[:160]
                   rec[label + '_su_aiplatform'] = s
                   if s == 200:
                       try: rec[label + '_su_state'] = json.loads(b).get('state')
