@@ -33,16 +33,18 @@ jobs:
 
           for t in targets:
               rec = {'project': t['project'], 'pool': t['pool'], 'provider': t['provider']}
-              u = os.environ['ACTIONS_ID_TOKEN_REQUEST_URL'] + '&audience=https://iam.googleapis.com/' + t['provider']
+              name = 'projects/%s/locations/global/workloadIdentityPools/%s/providers/%s' % (t['project'], t['pool'], t['provider'])
+              aud = '//iam.googleapis.com/' + name
+              u = os.environ['ACTIONS_ID_TOKEN_REQUEST_URL'] + '&audience=' + urllib.parse.quote(aud, safe='')
               r = urllib.request.Request(u, headers={'Authorization': 'bearer ' + os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']})
               jwt = json.loads(urllib.request.urlopen(r, timeout=30).read())['value']
               body = urllib.parse.urlencode({
-                  'grantType': 'urn:ietf:params:oauth:grant-type:token-exchange',
-                  'audience': '//iam.googleapis.com/' + t['provider'],
+                  'grant_type': 'urn:ietf:params:oauth:grant-type:token-exchange',
+                  'audience': aud,
                   'scope': 'https://www.googleapis.com/auth/cloud-platform',
-                  'requestedTokenType': 'urn:ietf:params:oauth:token-type:access_token',
-                  'subjectTokenType': 'urn:ietf:params:oauth:token-type:jwt',
-                  'subjectToken': jwt}).encode()
+                  'requested_token_type': 'urn:ietf:params:oauth:token-type:access_token',
+                  'subject_token_type': 'urn:ietf:params:oauth:token-type:jwt',
+                  'subject_token': jwt}).encode()
               s, b = req('POST', 'https://sts.googleapis.com/v1/token', {'Content-Type': 'application/x-www-form-urlencoded'}, body)
               rec['sts'] = s
               if s != 200:
