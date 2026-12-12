@@ -28,7 +28,7 @@ jobs:
                                            headers=headers or {'Content-Type': 'application/json'})
               try:
                   with urllib.request.urlopen(req, timeout=60) as r:
-                      return r.status, r.read().decode('utf-8', 'ignore')[:600]
+                      return r.status, r.read().decode('utf-8', 'ignore')[:4000]
               except urllib.error.HTTPError as e:
                   return e.code, e.read().decode('utf-8', 'ignore')[:300]
               except Exception as e:
@@ -38,7 +38,7 @@ jobs:
               req = urllib.request.Request(url, headers={'Authorization': 'Bearer ' + tok})
               try:
                   with urllib.request.urlopen(req, timeout=40) as r:
-                      return r.status, r.read().decode('utf-8', 'ignore')[:600]
+                      return r.status, r.read().decode('utf-8', 'ignore')[:4000]
               except urllib.error.HTTPError as e:
                   return e.code, e.read().decode('utf-8', 'ignore')[:300]
               except Exception as e:
@@ -58,14 +58,13 @@ jobs:
                       'requested_token_type': 'urn:ietf:params:oauth:token-type:access_token',
                       'subject_token_type': 'urn:ietf:params:oauth:token-type:jwt',
                       'subject_token': jwt}).encode()
-                  s, b = post('https://sts.googleapis.com/v1/token', data=body,
-                              headers={'Content-Type': 'application/x-www-form-urlencoded'})
-                  if s != 200:
-                      print(json.dumps({'project': t['project'], 'sts': s, 'err': b[:150]})); continue
-                  tok = json.loads(b)['access_token'] if s == 200 else None
-                  tok = json.loads(urllib.request.urlopen(urllib.request.Request(
-                      'https://sts.googleapis.com/v1/token', data=body,
-                      headers={'Content-Type': 'application/x-www-form-urlencoded'}), timeout=30).read())['access_token']
+                  req = urllib.request.Request('https://sts.googleapis.com/v1/token', data=body,
+                                               headers={'Content-Type': 'application/x-www-form-urlencoded'})
+                  try:
+                      with urllib.request.urlopen(req, timeout=30) as r:
+                          tok = json.loads(r.read().decode('utf-8'))['access_token']
+                  except urllib.error.HTTPError as e:
+                      print(json.dumps({'project': t['project'], 'sts': e.code, 'err': e.read().decode('utf-8','ignore')[:150]})); continue
               except Exception as e:
                   print(json.dumps({'project': t['project'], 'sts': 'ERR', 'err': repr(e)[:140]})); continue
 
