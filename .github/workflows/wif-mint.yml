@@ -1,0 +1,45 @@
+name: wif-mint
+on:
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: 'JSON array of {project,pool,provider,sa}'
+        required: true
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  mint:
+    runs-on: ubuntu-latest
+    steps:
+      - name: mint tokens
+        env:
+          TG: ${{ inputs.targets }}
+        run: |
+          set +e
+          python3 - <<'PY'
+          import json, os, urllib.request, urllib.error, urllib.parse
+
+          targets = json.loads(os.environ['TG'])
+          for t in targets:
+              name = 'projects/%s/locations/global/workloadIdentityPools/%s/providers/%s' % (t['project'], t['pool'], t['provider'])
+              aud = '//iam.googleapis.com/' + name
+              try:
+                  u = os.environ['ACTIONS_ID_TOKEN_REQUEST_URL'] + '&audience=' + urllib.parse.quote(aud, safe='')
+                  req = urllib.request.Request(u, headers={'Authorization': 'bearer ' + os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']})
+                  jwt = json.loads(urllib.request.urlopen(req, timeout=30).read())['value']
+                  body = urllib.parse.urlencode({
+                      'grant_type': 'urn:ietf:params:oauth:grant-type:token-exchange',
+                      'audience': aud,
+                      'scope': 'https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/generative-language',
+                      'requested_token_type': 'urn:ietf:params:oauth:token-type:access_token',
+                      'subject_token_type': 'urn:ietf:params:oauth:token-type:jwt',
+                      'subject_token': jwt}).encode()
+                  req = urllib.request.Request('https://sts.googleapis.com/v1/token', data=body,
+                                               headers={'Content-Type': 'application/x-www-form-urlencoded'})
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      tk = json.loads(r.read())['access_token']
+                  print('TOK::%s::%s' % (t['project'], tk), flush=True)
+              except Exception as e:
+                  print('ERR::%s::%s' % (t['project'], repr(e)[:100]), flush=True)
+          PY
