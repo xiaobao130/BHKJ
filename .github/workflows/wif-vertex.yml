@@ -1,0 +1,124 @@
+name: wif-vertex
+on:
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: 'JSON array of {project,pool,provider,sa}'
+        required: true
+        default: '[]'
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  vertex:
+    runs-on: ubuntu-latest
+    steps:
+      - name: WIF -> Vertex/gemini-4 + serviceusage + model list
+        env:
+          TARGETS: ${{ inputs.targets }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request, urllib.error, urllib.parse
+
+          targets = json.loads(os.environ['TARGETS'])
+
+          def post(url, body=None, headers=None, data=None):
+              req = urllib.request.Request(url, data=data, method='POST',
+                                           headers=headers or {'Content-Type': 'application/json'})
+              try:
+                  with urllib.request.urlopen(req, timeout=60) as r:
+                      return r.status, r.read().decode('utf-8', 'ignore')[:600]
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read().decode('utf-8', 'ignore')[:300]
+              except Exception as e:
+                  return 'ERR', repr(e)[:140]
+
+          def get(url, tok):
+              req = urllib.request.Request(url, headers={'Authorization': 'Bearer ' + tok})
+              try:
+                  with urllib.request.urlopen(req, timeout=40) as r:
+                      return r.status, r.read().decode('utf-8', 'ignore')[:600]
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read().decode('utf-8', 'ignore')[:300]
+              except Exception as e:
+                  return 'ERR', repr(e)[:140]
+
+          for t in targets:
+              name = 'projects/%s/locations/global/workloadIdentityPools/%s/providers/%s' % (t['project'], t['pool'], t['provider'])
+              aud = '//iam.googleapis.com/' + name
+              try:
+                  u = os.environ['ACTIONS_ID_TOKEN_REQUEST_URL'] + '&audience=' + urllib.parse.quote(aud, safe='')
+                  req = urllib.request.Request(u, headers={'Authorization': 'bearer ' + os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']})
+                  jwt = json.loads(urllib.request.urlopen(req, timeout=30).read())['value']
+                  body = urllib.parse.urlencode({
+                      'grant_type': 'urn:ietf:params:oauth:grant-type:token-exchange',
+                      'audience': aud,
+                      'scope': 'https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/generative-language',
+                      'requested_token_type': 'urn:ietf:params:oauth:token-type:access_token',
+                      'subject_token_type': 'urn:ietf:params:oauth:token-type:jwt',
+                      'subject_token': jwt}).encode()
+                  s, b = post('https://sts.googleapis.com/v1/token', data=body,
+                              headers={'Content-Type': 'application/x-www-form-urlencoded'})
+                  if s != 200:
+                      print(json.dumps({'project': t['project'], 'sts': s, 'err': b[:150]})); continue
+                  tok = json.loads(b)['access_token'] if s == 200 else None
+                  tok = json.loads(urllib.request.urlopen(urllib.request.Request(
+                      'https://sts.googleapis.com/v1/token', data=body,
+                      headers={'Content-Type': 'application/x-www-form-urlencoded'}), timeout=30).read())['access_token']
+              except Exception as e:
+                  print(json.dumps({'project': t['project'], 'sts': 'ERR', 'err': repr(e)[:140]})); continue
+
+              rec = {'project': t['project'], 'sts': 200, 'fed': True}
+
+              # SA impersonation -> 拿到的 token 权限=SA 的 IAM
+              sa = t.get('sa') or ''
+              imp = None
+              if sa:
+                  s, b = post('https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/%s:generateAccessToken' % sa,
+                              body={'scope': ['https://www.googleapis.com/auth/cloud-platform']},
+                              headers={'Authorization': 'Bearer ' + tok, 'Content-Type': 'application/json'},
+                              data=json.dumps({'scope': ['https://www.googleapis.com/auth/cloud-platform']}).encode())
+                  if s == 200:
+                      imp = json.loads(b).get('accessToken')
+                  rec['impersonate'] = s
+              tokens = [('fed', tok)] + ([('sa', imp)] if imp else [])
+
+              p = t['project']
+              for label, tk in tokens:
+                  # serviceusage: aiplatform 是否启用
+                  s, b = get('https://serviceusage.googleapis.com/v1/projects/%s/services/aiplatform.googleapis.com' % p, tk)
+                  rec[label + '_su_aiplatform'] = s
+                  if s == 200:
+                      try: rec[label + '_su_state'] = json.loads(b).get('state')
+                      except Exception: pass
+                  # generativelanguage OAuth 路径列模型
+                  s, b = get('https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000', tk)
+                  rec[label + '_gl_models'] = s
+                  if s == 200:
+                      try: rec[label + '_gl_n'] = len(json.loads(b).get('models') or [])
+                      except Exception: pass
+                  # Vertex gemini-4 generateContent（global + us-central1 两种 location）
+                  for loc in ['global', 'us-central1']:
+                      for m in ['gemini-4-argon','gemini-4-carbon','gemini-4-hydrogen','gemini-4-neon']:
+                          url = 'https://%s-aiplatform.googleapis.com/v1/projects/%s/locations/%s/publishers/google/models/%s:generateContent' % (loc, p, loc, m)
+                          s, b = post(url, headers={'Authorization': 'Bearer ' + tk, 'Content-Type': 'application/json'},
+                                      data=json.dumps({'contents': [{'role': 'user', 'parts': [{'text': 'hi'}]}],
+                                                       'generationConfig': {'maxOutputTokens': 16}}).encode())
+                          rec['%s_vx_%s_%s' % (label, loc[:3], m.split('-')[2])] = s
+                          if s == 200:
+                              try: rec['%s_vx_tok_%s' % (label, m.split('-')[2])] = (json.loads(b).get('usageMetadata') or {}).get('totalTokenCount')
+                              except Exception: pass
+                              rec['%s_vx_txt' % label] = b[:200]
+                  # generativelanguage OAuth 打 gemini-4
+                  for m in ['gemini-4-argon','gemini-4-carbon','gemini-4-hydrogen','gemini-4-neon']:
+                      s, b = post('https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent' % m,
+                                  headers={'Authorization': 'Bearer ' + tk, 'Content-Type': 'application/json'},
+                                  data=json.dumps({'contents': [{'role': 'user', 'parts': [{'text': 'hi'}]}],
+                                                   'generationConfig': {'maxOutputTokens': 16}}).encode())
+                      rec['%s_gl_%s' % (label, m.split('-')[2])] = s
+                      if s == 200:
+                          try: rec['%s_gl_tok_%s' % (label, m.split('-')[2])] = (json.loads(b).get('usageMetadata') or {}).get('totalTokenCount')
+                          except Exception: pass
+              print(json.dumps(rec, ensure_ascii=False))
+          PY
